@@ -1,25 +1,26 @@
-
 package com.example.smartsheetui.service;
 
 import com.example.smartsheetui.auth.TokenStore;
 import com.smartsheet.api.Smartsheet;
 import com.smartsheet.api.SmartsheetFactory;
-import com.smartsheet.api.models.Cell;
-import com.smartsheet.api.models.Column;
-import com.smartsheet.api.models.Row;
-import com.smartsheet.api.models.Sheet;
+import com.smartsheet.api.models.*;
+import java.util.Collections;
 import jakarta.servlet.http.HttpSession;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Service;
 
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
 @Service
 public class SmartsheetService {
 
-    private final ObjectProvider<Smartsheet> patClientProvider; // optional global PAT client
+    private final ObjectProvider<Smartsheet> patClientProvider;
     private final TokenStore tokenStore;
+
+    // ✅ Cache clients per user — avoids re-allocating connection pools per request
+    private final Map<String, Smartsheet> clientCache = new ConcurrentHashMap<>();
 
     public SmartsheetService(ObjectProvider<Smartsheet> patClientProvider,
                              TokenStore tokenStore) {
@@ -27,7 +28,6 @@ public class SmartsheetService {
         this.tokenStore = tokenStore;
     }
 
-    /** Build a client for the current session user (OAuth), or fallback to PAT if present. */
     public Smartsheet clientForSession(HttpSession session) {
         if (session != null) {
             String userId = (String) session.getAttribute("userId");
@@ -36,39 +36,55 @@ public class SmartsheetService {
                 if (token != null) {
                     Object at = token.get("access_token");
                     if (at != null) {
-                        return SmartsheetFactory.createDefaultClient(String.valueOf(at));
+                        return clientCache.computeIfAbsent(userId,
+                            id -> SmartsheetFactory.createDefaultClient(String.valueOf(at)));
                     }
                 }
             }
         }
         Smartsheet pat = patClientProvider.getIfAvailable();
         if (pat != null) return pat;
-        throw new IllegalStateException("No Smartsheet token available: user not authenticated and no PAT configured.");
+        throw new IllegalStateException("No Smartsheet token available.");
     }
 
-    /** Normalized table for UI rendering */
-    public Map<String, Object> getSheetAsTable(long sheetId, HttpSession session) throws com.smartsheet.api.SmartsheetException {
-        Smartsheet client = clientForSession(session);
-        Sheet sheet = client.sheetResources().getSheet(sheetId);
+    public void evictClient(String userId) {
+        clientCache.remove(userId);
+    }
 
-        List<Map<String, Object>> columns = new ArrayList<>();
-        for (Column c : sheet.getColumns()) {
-            Map<String, Object> cm = new LinkedHashMap<>();
-            cm.put("id", c.getId());
-            cm.put("title", c.getTitle());
-            columns.add(cm);
-        }
+    public Map<String, Object> getSheetAsTable(long sheetId, HttpSession session)
+            throws com.smartsheet.api.SmartsheetException {
+
+        Smartsheet client = clientForSession(session);
+
+        // ✅ Fetch without extras — no attachments, discussions, or cell history
+        Sheet sheet = client.sheetResources().getSheet(
+            sheetId,
+            EnumSet.noneOf(SheetInclusion.class),
+            null, null, null, null, null, null
+        );
 
         Map<Long, String> colIdToTitle = sheet.getColumns().stream()
                 .collect(Collectors.toMap(Column::getId, Column::getTitle));
 
-        List<Map<String, Object>> rows = new ArrayList<>();
+        List<Map<String, Object>> columns = sheet.getColumns().stream()
+                .map(c -> {
+                    Map<String, Object> cm = new LinkedHashMap<>();
+                    cm.put("id", c.getId());
+                    cm.put("title", c.getTitle());
+                    return cm;
+                })
+                .collect(Collectors.toList());
+
+        List<Map<String, Object>> rows = new ArrayList<>(sheet.getRows().size());
         for (Row r : sheet.getRows()) {
             Map<String, Object> cellsByTitle = new LinkedHashMap<>();
             if (r.getCells() != null) {
                 for (Cell cell : r.getCells()) {
                     String title = colIdToTitle.get(cell.getColumnId());
-                    Object value = (cell.getDisplayValue() != null) ? cell.getDisplayValue() : cell.getValue();
+                    if (title == null) continue; // skip unknown columns
+                    Object value = cell.getDisplayValue() != null
+                            ? cell.getDisplayValue()
+                            : cell.getValue();
                     cellsByTitle.put(title, value);
                 }
             }
@@ -86,37 +102,60 @@ public class SmartsheetService {
         return out;
     }
 
-    /** Update approval cell */
     public Map<String, Object> updateApprovalCell(long sheetId,
-                                                  long rowId,
-                                                  List<String> approvalTitles,
-                                                  String newValue,
-                                                  HttpSession session) throws com.smartsheet.api.SmartsheetException {
-        Smartsheet client = clientForSession(session);
-        Sheet sheet = client.sheetResources().getSheet(sheetId);
+                                              long rowId,
+                                              List<String> approvalTitles,
+                                              String newValue,
+                                              HttpSession session)
+        throws com.smartsheet.api.SmartsheetException {
 
-        Long approvalColId = null;
-        for (Column c : sheet.getColumns()) {
-            String ct = c.getTitle();
-            for (String cand : approvalTitles) {
-                if (norm(ct).equals(norm(cand))) { approvalColId = c.getId(); break; }
+    Smartsheet client = clientForSession(session);
+
+    // ✅ Pass pageSize=1, page=1 with an empty rowIds set so the API returns
+    //    column metadata but effectively zero row data
+    Sheet sheet = client.sheetResources().getSheet(
+        sheetId,
+        null,                        // no extra inclusions
+        null,                        // no exclusions
+        Collections.emptySet(),      // rowIds = empty set → no rows returned
+        null,                        // rowNumbers
+        null,                        // columnIds
+        1,                           // pageSize = 1
+        1                            // page = 1
+    );
+
+    Long approvalColId = null;
+    for (Column c : sheet.getColumns()) {
+        for (String cand : approvalTitles) {
+            if (norm(c.getTitle()).equals(norm(cand))) {
+                approvalColId = c.getId();
+                break;
             }
-            if (approvalColId != null) break;
         }
-        if (approvalColId == null) throw new IllegalStateException("Approval column not found: " + approvalTitles);
-
-        List<Cell> cells = new Cell.UpdateRowCellsBuilder().addCell(approvalColId, newValue).build();
-        Row row = new Row();
-        row.setId(rowId);
-        row.setCells(cells);
-        client.sheetResources().rowResources().updateRows(sheetId, List.of(row));
-
-        Map<String,Object> resp = new LinkedHashMap<>();
-        resp.put("ok", true);
-        resp.put("rowId", rowId);
-        resp.put("value", newValue);
-        return resp;
+        if (approvalColId != null) break;
     }
 
-    private static String norm(String s) { return (s==null?"":s).toLowerCase().replaceAll("[^a-z0-9]", ""); }
+    if (approvalColId == null) {
+        throw new IllegalStateException("Approval column not found: " + approvalTitles);
+    }
+
+    List<Cell> cells = new Cell.UpdateRowCellsBuilder()
+            .addCell(approvalColId, newValue)
+            .build();
+
+    Row row = new Row();
+    row.setId(rowId);
+    row.setCells(cells);
+
+    client.sheetResources().rowResources().updateRows(sheetId, List.of(row));
+
+    Map<String, Object> resp = new LinkedHashMap<>();
+    resp.put("ok", true);
+    resp.put("rowId", rowId);
+    resp.put("value", newValue);
+    return resp;
+}
+    private static String norm(String s) {
+        return (s == null ? "" : s).toLowerCase().replaceAll("[^a-z0-9]", "");
+    }
 }
