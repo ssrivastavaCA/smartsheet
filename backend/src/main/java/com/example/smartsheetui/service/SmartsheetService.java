@@ -4,7 +4,7 @@ import com.example.smartsheetui.auth.TokenStore;
 import com.smartsheet.api.Smartsheet;
 import com.smartsheet.api.SmartsheetFactory;
 import com.smartsheet.api.models.*;
-import com.smartsheet.api.models.enums.SheetInclusion;
+import java.util.Collections;
 import jakarta.servlet.http.HttpSession;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Service;
@@ -103,53 +103,58 @@ public class SmartsheetService {
     }
 
     public Map<String, Object> updateApprovalCell(long sheetId,
-                                                  long rowId,
-                                                  List<String> approvalTitles,
-                                                  String newValue,
-                                                  HttpSession session)
-            throws com.smartsheet.api.SmartsheetException {
+                                              long rowId,
+                                              List<String> approvalTitles,
+                                              String newValue,
+                                              HttpSession session)
+        throws com.smartsheet.api.SmartsheetException {
 
-        Smartsheet client = clientForSession(session);
+    Smartsheet client = clientForSession(session);
 
-        // ✅ KEY FIX: fetch ONLY column metadata — no rows, no cell data loaded
-        Sheet sheet = client.sheetResources().getSheet(
-            sheetId,
-            EnumSet.of(SheetInclusion.COLUMN_ONLY),
-            null, null, null, null, null, null
-        );
+    // ✅ Pass pageSize=1, page=1 with an empty rowIds set so the API returns
+    //    column metadata but effectively zero row data
+    Sheet sheet = client.sheetResources().getSheet(
+        sheetId,
+        null,                        // no extra inclusions
+        null,                        // no exclusions
+        Collections.emptySet(),      // rowIds = empty set → no rows returned
+        null,                        // rowNumbers
+        null,                        // columnIds
+        1,                           // pageSize = 1
+        1                            // page = 1
+    );
 
-        Long approvalColId = null;
-        for (Column c : sheet.getColumns()) {
-            for (String cand : approvalTitles) {
-                if (norm(c.getTitle()).equals(norm(cand))) {
-                    approvalColId = c.getId();
-                    break;
-                }
+    Long approvalColId = null;
+    for (Column c : sheet.getColumns()) {
+        for (String cand : approvalTitles) {
+            if (norm(c.getTitle()).equals(norm(cand))) {
+                approvalColId = c.getId();
+                break;
             }
-            if (approvalColId != null) break;
         }
-
-        if (approvalColId == null) {
-            throw new IllegalStateException("Approval column not found: " + approvalTitles);
-        }
-
-        List<Cell> cells = new Cell.UpdateRowCellsBuilder()
-                .addCell(approvalColId, newValue)
-                .build();
-
-        Row row = new Row();
-        row.setId(rowId);
-        row.setCells(cells);
-
-        client.sheetResources().rowResources().updateRows(sheetId, List.of(row));
-
-        Map<String, Object> resp = new LinkedHashMap<>();
-        resp.put("ok", true);
-        resp.put("rowId", rowId);
-        resp.put("value", newValue);
-        return resp;
+        if (approvalColId != null) break;
     }
 
+    if (approvalColId == null) {
+        throw new IllegalStateException("Approval column not found: " + approvalTitles);
+    }
+
+    List<Cell> cells = new Cell.UpdateRowCellsBuilder()
+            .addCell(approvalColId, newValue)
+            .build();
+
+    Row row = new Row();
+    row.setId(rowId);
+    row.setCells(cells);
+
+    client.sheetResources().rowResources().updateRows(sheetId, List.of(row));
+
+    Map<String, Object> resp = new LinkedHashMap<>();
+    resp.put("ok", true);
+    resp.put("rowId", rowId);
+    resp.put("value", newValue);
+    return resp;
+}
     private static String norm(String s) {
         return (s == null ? "" : s).toLowerCase().replaceAll("[^a-z0-9]", "");
     }
